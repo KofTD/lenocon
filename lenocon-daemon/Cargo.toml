@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 lenocon-core = { path = "../lenocon-core" }
-ksni = "0.3.4"
+ksni = "0.3.8"
 tokio = "1.52.3"
 log = "0.4.30"
 simplelog = "0.12.2"

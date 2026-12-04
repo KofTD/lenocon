@@ -1,7 +1,7 @@
 use clap::Parser;
 use clap::Subcommand;
 
-use lenocon_core::{CONSERVATION_FILE_PATH, read_status, set_status, toggle_status};
+use lenocon_core::{Battery, ChargeType};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -12,28 +12,34 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// set conservation mode off
-    Disable,
-    /// set conservation mode on
-    Enable,
+    /// change charge type mode
+    Change {
+        #[arg(value_enum)]
+        charge_type: ChargeType,
+    },
     /// check conservation mode status
     Status,
-    /// toggle conservation mode
-    Toggle,
 }
 
 fn main() {
     let args = Args::parse();
 
-    let result = match args.command {
-        Commands::Enable => set_status(true).map(|_| true),
-        Commands::Disable => set_status(false).map(|_| false),
-        Commands::Status => read_status(),
-        Commands::Toggle => toggle_status(),
+    let mut battery = match Battery::new() {
+        Ok(battery) => battery,
+        Err(err) => {
+            println!("{}", err);
+            return;
+        }
     };
-
-    match result {
-        Ok(enabled) => println!("Conservation mode: {}", if enabled { "ON" } else { "OFF" }),
-        Err(err) => eprintln!("Error: {} to file {}", err, CONSERVATION_FILE_PATH),
-    }
+    match args.command {
+        Commands::Change { charge_type } => {
+            match battery.change_charge_type(charge_type) {
+                Ok(_) => println!("Charge type set to {}", charge_type),
+                Err(err) => println!("{}", err),
+            };
+        }
+        Commands::Status => {
+            println!("Charge type is {}", battery.charge_type());
+        }
+    };
 }

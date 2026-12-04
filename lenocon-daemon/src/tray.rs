@@ -1,152 +1,187 @@
+use ksni::Tray;
+use ksni::menu::{MenuItem, StandardItem};
+use lenocon_core::{Battery, ChargeType};
+use log::error;
+use tokio::sync::mpsc;
+
 use crate::config::Config;
 
-use ksni::menu::{MenuItem, StandardItem};
-use log::error;
+pub enum TrayEvent {
+    ChangeChargeType(ChargeType),
+    Quit,
+}
 
 pub struct LenoconTray {
     config: Config,
-    enabled: bool,
+    battery: Option<Battery>,
+    change_pending: bool,
+    last_error: Option<String>,
+    tx: mpsc::UnboundedSender<TrayEvent>,
 }
 
 impl LenoconTray {
-    pub fn from(config: Config) -> Self {
+    pub fn new(config: Config, tx: mpsc::UnboundedSender<TrayEvent>) -> Self {
         Self {
             config,
-            enabled: lenocon_core::read_status()
-                .inspect_err(|err| {
-                    error!(
-                        "Can't read {}: {}",
-                        lenocon_core::CONSERVATION_FILE_PATH,
-                        err
-                    )
-                })
-                .unwrap_or(false),
+            battery: Self::read_battery(),
+            change_pending: false,
+            last_error: None,
+            tx,
         }
     }
-    pub fn config(&self) -> &Config {
-        &self.config
+
+    fn read_battery() -> Option<Battery> {
+        Battery::new()
+            .inspect_err(|error| error!("Failed to initialize battery: {error}"))
+            .ok()
     }
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
+
     pub fn update_status(&mut self) {
-        match lenocon_core::read_status() {
-            Ok(new) => self.enabled = new,
-            Err(err) => error!(
-                "Can't read {}: {}",
-                lenocon_core::CONSERVATION_FILE_PATH,
-                err
-            ),
-        }
-    }
-    fn status_str(&self) -> &'static str {
-        if self.enabled { "ON" } else { "OFF" }
-    }
-}
-
-struct StandardItemBuilder<T> {
-    label: String,
-    enabled: bool,
-    icon_name: String,
-    activate: Box<dyn Fn(&mut T) + Send>,
-}
-
-fn noop<T>(_: &mut T) {}
-
-impl<T: 'static> StandardItemBuilder<T> {
-    fn new() -> Self {
-        Self {
-            label: String::new(),
-            enabled: false,
-            icon_name: String::new(),
-            activate: Box::new(noop::<T>),
+        let update_result = self.battery.as_mut().map(Battery::update);
+        match update_result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                error!("Failed to refresh battery state: {error}");
+                self.battery = Self::read_battery();
+            }
+            None => self.battery = Self::read_battery(),
         }
     }
 
-    fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = label.into();
-        self
+    pub fn finish_change(&mut self, error: Option<String>) {
+        self.change_pending = false;
+        self.last_error = error;
+        self.update_status();
     }
 
-    fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
+    fn current_charge_type(&self) -> Option<ChargeType> {
+        self.battery.as_ref().map(Battery::charge_type)
     }
 
-    fn icon_name(mut self, icon_name: impl Into<String>) -> Self {
-        self.icon_name = icon_name.into();
-        self
+    fn request_charge_type(&mut self, charge_type: ChargeType) {
+        if self.change_pending {
+            return;
+        }
+        match self.tx.send(TrayEvent::ChangeChargeType(charge_type)) {
+            Ok(()) => {
+                self.change_pending = true;
+                self.last_error = None;
+            }
+            Err(error) => {
+                error!("Failed to dispatch charge type change: {error}");
+                self.last_error = Some("Internal error: could not dispatch request".into());
+            }
+        }
     }
 
-    fn activate(mut self, activate: impl Fn(&mut T) + Send + 'static) -> Self {
-        self.activate = Box::new(activate);
-        self
-    }
+    fn charge_type_item(&self, charge_type: ChargeType) -> MenuItem<Self> {
+        let selected = self.current_charge_type() == Some(charge_type);
+        let label = if selected {
+            charge_type.label().to_owned()
+        } else {
+            charge_type.label().to_owned()
+        };
+        let enabled = self.battery.is_some() && !self.change_pending;
 
-    fn build(self) -> StandardItem<T> {
         StandardItem {
-            label: self.label,
-            enabled: self.enabled,
-            icon_name: self.icon_name,
-            activate: self.activate,
+            label,
+            enabled,
+            activate: Box::new(move |tray: &mut Self| tray.request_charge_type(charge_type)),
             ..Default::default()
         }
+        .into()
     }
 }
 
-fn toggle_status(tray: &mut LenoconTray) {
-    let result = std::process::Command::new("pkexec")
-        .args(["/usr/bin/lenocon", "toggle"])
-        .output();
-
-    match result {
-        Ok(out) if out.status.success() => tray.update_status(),
-        Ok(out) => error!(
-            "pkexec lenocon failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim_end_matches('\n')
-        ),
-        Err(e) => error!("Failed to spawn pkexec: {e}"),
-    }
-}
-
-impl ksni::Tray for LenoconTray {
+impl Tray for LenoconTray {
     fn id(&self) -> String {
-        env!("CARGO_PKG_NAME").into()
+        env!("CARGO_PKG_NAME").to_owned()
     }
 
     fn icon_name(&self) -> String {
-        match self.enabled {
-            true => self.config().on_icon.clone(),
-            false => self.config().off_icon.clone(),
-        }
+        self.config.icon_for(self.current_charge_type()).to_owned()
     }
 
     fn title(&self) -> String {
-        format!("Conservation mode: {}", self.status_str())
+        if self.change_pending {
+            return "Changing charge type…".to_owned();
+        }
+        match self.current_charge_type() {
+            Some(charge_type) => format!("Charge type: {}", charge_type.label()),
+            None => "Battery charge type unavailable".to_owned(),
+        }
     }
 
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        vec![
-            StandardItemBuilder::new()
-                .label(format!("Conservation: {}", self.status_str()))
-                .enabled(false)
-                .icon_name(self.icon_name())
-                .build()
-                .into(),
+    fn menu_about_to_show(&mut self) {
+        self.update_status();
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let mut items: Vec<MenuItem<Self>> = vec![
+            StandardItem {
+                label: self.title(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
-            StandardItemBuilder::new()
-                .label("Toggle")
-                .enabled(true)
-                .activate(toggle_status)
-                .build()
+        ];
+
+        if self.change_pending {
+            items.push(
+                StandardItem {
+                    label: "Waiting for authorization…".to_owned(),
+                    enabled: false,
+                    ..Default::default()
+                }
                 .into(),
-            StandardItemBuilder::new()
-                .label("Quit")
-                .enabled(true)
-                .activate(|_| std::process::exit(0))
-                .build()
+            );
+        } else if let Some(error) = &self.last_error {
+            items.push(
+                StandardItem {
+                    label: format!("Error: {error}"),
+                    enabled: false,
+                    ..Default::default()
+                }
                 .into(),
-        ]
+            );
+        } else if self.battery.is_none() {
+            items.push(
+                StandardItem {
+                    label: "Battery unavailable".to_owned(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.push(self.charge_type_item(ChargeType::Fast));
+        items.push(self.charge_type_item(ChargeType::Standard));
+        items.push(self.charge_type_item(ChargeType::LongLife));
+
+        items.push(MenuItem::Separator);
+        items.push(
+            StandardItem {
+                label: "Refresh".to_owned(),
+                icon_name: "view-refresh".to_owned(),
+                activate: Box::new(|tray: &mut Self| tray.update_status()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Quit".to_owned(),
+                icon_name: "application-exit".to_owned(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayEvent::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items
     }
 }
