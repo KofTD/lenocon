@@ -4,10 +4,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use ksni::TrayMethods;
-use lenocon_core::{Battery, ChargeType};
+use lenocon_core::ChargeType;
 use log::{error, info};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
-use tokio::time::sleep;
+use tokio::time::interval;
 
 use lenocon_daemon::config::Config;
 use lenocon_daemon::logging::configure_logger;
@@ -24,8 +25,6 @@ async fn main() {
         Config::default()
     });
 
-    let poll_interval = Duration::from_secs(config.poll_interval_secs);
-
     let (tx, mut rx) = mpsc::unbounded_channel();
     let tray = LenoconTray::new(config.clone(), tx);
     let handle = match tray.spawn().await {
@@ -36,49 +35,30 @@ async fn main() {
         }
     };
 
-    let mut battery = Battery::new()
-        .inspect_err(|error| {
-            error!("Failed to detect battery at startup: {error}");
-        })
-        .ok();
-    let mut previous_charge_type = battery.as_ref().map(Battery::charge_type);
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            error!("Failed to listen for SIGTERM: {error}");
+            return;
+        }
+    };
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            error!("Failed to listen for SIGINT: {error}");
+            return;
+        }
+    };
+
+    let mut ticker = interval(Duration::from_secs(config.poll_interval_secs));
 
     loop {
         tokio::select! {
-            _ = sleep(poll_interval) => {
-                let still_alive = battery
-                    .as_mut()
-                    .map(|battery| match battery.update() {
-                        Ok(()) => true,
-                        Err(error) => {
-                            error!("Failed to read battery charge type: {error}");
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-
-                if !still_alive {
-                    battery = match Battery::new() {
-                        Ok(battery) => Some(battery),
-                        Err(error) => {
-                            error!("Battery is still unavailable: {error}");
-                            None
-                        }
-                    };
-                }
-
-                let current_charge_type = battery.as_ref().map(Battery::charge_type);
-                if current_charge_type != previous_charge_type {
-                    handle
-                        .update(|tray: &mut LenoconTray| tray.update_status())
-                        .await;
-                    match current_charge_type {
-                        Some(charge_type) => {
-                            info!("Battery charge type changed to {}", charge_type.label())
-                        }
-                        None => info!("Battery charge type is unavailable"),
-                    }
-                    previous_charge_type = current_charge_type;
+            _ = ticker.tick() => {
+                if let Some(Some(message)) =
+                    handle.update(|tray: &mut LenoconTray| tray.poll()).await
+                {
+                    info!("{message}");
                 }
             }
             event = rx.recv() => match event {
@@ -108,14 +88,21 @@ async fn main() {
                     handle
                         .update(move |tray: &mut LenoconTray| tray.finish_change(error_message))
                         .await;
-
-                    battery = Battery::new().ok();
-                    previous_charge_type = battery.as_ref().map(Battery::charge_type);
                 }
                 Some(TrayEvent::Quit) | None => break,
             },
+            _ = sigterm.recv() => {
+                info!("Received SIGTERM, shutting down");
+                break;
+            }
+            _ = sigint.recv() => {
+                info!("Received SIGINT, shutting down");
+                break;
+            }
         }
     }
+
+    handle.shutdown().await;
 }
 
 fn resolve_binary(name: &str) -> Result<PathBuf, String> {
@@ -149,5 +136,34 @@ fn run_pkexec(binary: &str, charge_type: ChargeType) -> Result<(), String> {
         Err(format!("pkexec exited with {}", output.status))
     } else {
         Err(format!("pkexec failed ({}): {}", output.status, stderr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_binaries_from_path() {
+        let resolved = resolve_binary("sh").expect("`sh` should be found in PATH");
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn passes_through_explicit_paths() {
+        assert_eq!(
+            resolve_binary("/usr/bin/lenocon").unwrap(),
+            PathBuf::from("/usr/bin/lenocon")
+        );
+        assert_eq!(
+            resolve_binary("./lenocon").unwrap(),
+            PathBuf::from("./lenocon")
+        );
+    }
+
+    #[test]
+    fn missing_binary_reports_error() {
+        let error = resolve_binary("definitely-not-a-real-binary-9f3a").unwrap_err();
+        assert!(error.contains("could not find"));
     }
 }

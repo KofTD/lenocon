@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 lenocon-core = { path = "../lenocon-core" }
 ksni = "0.3.8"
-tokio = "1.52.3"
+tokio = { version = "1.52.3", features = ["rt", "macros", "sync", "time", "signal"] }
 log = "0.4.30"
 simplelog = "0.12.2"
 toml = { version = "1.1.2", features = ["serde"] }

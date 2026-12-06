@@ -1,11 +1,12 @@
 use ksni::Tray;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem};
 use lenocon_core::{Battery, ChargeType};
 use log::error;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
 
+#[derive(Debug)]
 pub enum TrayEvent {
     ChangeChargeType(ChargeType),
     Quit,
@@ -36,16 +37,38 @@ impl LenoconTray {
             .ok()
     }
 
-    pub fn update_status(&mut self) {
-        let update_result = self.battery.as_mut().map(Battery::update);
-        match update_result {
-            Some(Ok(())) => {}
+    /// Re-reads the sysfs attribute, re-detecting the battery when needed.
+    /// Returns `true` if the refresh failed.
+    fn sync_battery(&mut self) -> bool {
+        match self.battery.as_mut().map(Battery::update) {
+            Some(Ok(())) => false,
             Some(Err(error)) => {
                 error!("Failed to refresh battery state: {error}");
                 self.battery = Self::read_battery();
+                true
             }
-            None => self.battery = Self::read_battery(),
+            None => {
+                self.battery = Self::read_battery();
+                true
+            }
         }
+    }
+
+    pub fn update_status(&mut self) {
+        self.sync_battery();
+    }
+
+    /// Polls the battery and, if anything changed, returns a line to log.
+    pub fn poll(&mut self) -> Option<String> {
+        let previous = self.current_charge_type();
+        if self.sync_battery() {
+            return None;
+        }
+        let current = self.current_charge_type();
+        (current != previous).then(|| match current {
+            Some(charge_type) => format!("Battery charge type is now {}", charge_type.label()),
+            None => "Battery charge type is unavailable".to_owned(),
+        })
     }
 
     pub fn finish_change(&mut self, error: Option<String>) {
@@ -74,20 +97,41 @@ impl LenoconTray {
         }
     }
 
-    fn charge_type_item(&self, charge_type: ChargeType) -> MenuItem<Self> {
-        let selected = self.current_charge_type() == Some(charge_type);
-        let label = if selected {
-            charge_type.label().to_owned()
-        } else {
-            charge_type.label().to_owned()
-        };
-        let enabled = self.battery.is_some() && !self.change_pending;
-
+    fn disabled_item(label: &str) -> MenuItem<Self> {
         StandardItem {
-            label,
-            enabled,
-            activate: Box::new(move |tray: &mut Self| tray.request_charge_type(charge_type)),
+            label: label.to_owned(),
+            enabled: false,
             ..Default::default()
+        }
+        .into()
+    }
+
+    /// A radio submenu listing only the modes the battery currently offers.
+    fn charge_type_submenu(&self) -> MenuItem<Self> {
+        let battery = self.battery.as_ref().expect("caller checked for battery");
+        let supported = battery.supported().to_vec();
+        let selected = supported
+            .iter()
+            .position(|charge_type| *charge_type == battery.charge_type())
+            .unwrap_or(usize::MAX);
+
+        let options = supported
+            .iter()
+            .map(|charge_type| RadioItem {
+                label: charge_type.label().to_owned(),
+                enabled: !self.change_pending,
+                ..Default::default()
+            })
+            .collect();
+
+        RadioGroup {
+            selected,
+            select: Box::new(move |tray: &mut Self, index: usize| {
+                if let Some(charge_type) = supported.get(index).copied() {
+                    tray.request_charge_type(charge_type);
+                }
+            }),
+            options,
         }
         .into()
     }
@@ -117,48 +161,19 @@ impl Tray for LenoconTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut items: Vec<MenuItem<Self>> = vec![
-            StandardItem {
-                label: self.title(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-        ];
+        let mut items: Vec<MenuItem<Self>> =
+            vec![Self::disabled_item(&self.title()), MenuItem::Separator];
 
         if self.change_pending {
-            items.push(
-                StandardItem {
-                    label: "Waiting for authorization…".to_owned(),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
+            items.push(Self::disabled_item("Waiting for authorization…"));
         } else if let Some(error) = &self.last_error {
-            items.push(
-                StandardItem {
-                    label: format!("Error: {error}"),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        } else if self.battery.is_none() {
-            items.push(
-                StandardItem {
-                    label: "Battery unavailable".to_owned(),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
+            items.push(Self::disabled_item(&format!("Error: {error}")));
         }
 
-        items.push(self.charge_type_item(ChargeType::Fast));
-        items.push(self.charge_type_item(ChargeType::Standard));
-        items.push(self.charge_type_item(ChargeType::LongLife));
+        match &self.battery {
+            Some(_) => items.push(self.charge_type_submenu()),
+            None => items.push(Self::disabled_item("Battery unavailable")),
+        }
 
         items.push(MenuItem::Separator);
         items.push(
