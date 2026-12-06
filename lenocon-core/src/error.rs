@@ -14,6 +14,12 @@ pub enum Error {
     #[error("no active charge type found")]
     NoActiveChargeType,
 
+    #[error("several active charge types found")]
+    MultipleActiveChargeTypes,
+
     #[error("unknown charge type: {0}")]
     UnknownChargeType(String),
+
+    #[error("charge type {0} is not currently offered by the battery")]
+    ChargeTypeUnavailable(String),
 }
